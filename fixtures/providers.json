@@ -40,6 +40,14 @@
       "key": "sk-test-grant",
       "chat": "https://grant-chan.example/v1",
       "models": ["free-bee"]
+    },
+    {
+      "id": "market-chan",
+      "name": "Market Chan",
+      "key": "sk-test-market",
+      "chat": "https://market-chan.example/v1",
+      "unlisted": true,
+      "models": ["market-model-a", "market-model-b", "market-free", "market-unknown"]
     }
   ],
   "groups": [

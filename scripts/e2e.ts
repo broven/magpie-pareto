@@ -18,7 +18,7 @@ async function digest(path: string): Promise<string | null> {
 const hashBefore = { providers: await digest(realProviders), settings: await digest(realSettings) };
 
 const stack = await startFixtureStack();
-const { base, token, sandboxRoot } = stack;
+const { base, token, sandboxRoot, stubLog } = stack;
 const auth = () => ({ "x-pareto-token": token });
 const artifact: any = {
   started: new Date().toISOString(),
@@ -88,11 +88,85 @@ try {
   const providers = new Set(c1.points.map((point: any) => point.provider));
   assert.deepEqual([...providers].sort(), ["chan-a", "chan-b", "grant-chan"]);
   assert.ok(c1.points.every((point: any) => !point.model.startsWith("group/") && !point.model.startsWith("auto/")));
-  assert.ok(c1.noScore.every((item: any) => ["chan-a", "chan-b", "mock-chan"].includes(item.provider)));
+  assert.ok(c1.noScore.every((item: any) => ["chan-a", "chan-b", "mock-chan", "market-chan"].includes(item.provider)));
   assert.ok(!c1.points.some((point: any) => point.model === "no-price"));
   assert.equal(c1.boards.length, 10, "8 RAP boards plus ECI and SWE");
   check("1 only /v1/models provider/model entries; group and auto skipped", {
     providers: [...providers], boards: c1.boards.map((board: any) => board.id),
+  });
+
+  // 1e: a provider magpie keeps for routing groups alone (providers.json
+  // unlisted) is not in /v1/models; the chart draws it too, priced one
+  // `magpie model price` a model, filled in the background (never holding a
+  // chart request), and it is marked on its chip.
+  assert.ok(!providers.has("market-chan"), "an unlisted provider is not in /v1/models");
+  let waited = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  const pendingSeen = Boolean(waited.unlistedPending) || Boolean(waited.providers.find((provider: any) => provider.id === "market-chan"));
+  const waitDeadline = Date.now() + 20_000;
+  while (waited.unlistedPending) {
+    if (Date.now() > waitDeadline) throw new Error("the unlisted price fill did not finish");
+    await Bun.sleep(120);
+    waited = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  }
+  const marketChip = waited.providers.find((provider: any) => provider.id === "market-chan");
+  assert.ok(marketChip, "the unlisted provider reaches the chart's provider list");
+  assert.equal(marketChip.unlisted, true, "the chip says the provider is unlisted");
+  assert.equal(marketChip.modelCount, 3, "the three priced models count; the one magpie can't price doesn't");
+  const noScoreOf = (data: any, provider: string, model: string) =>
+    data.noScore.find((item: any) => item.provider === provider && item.model === model);
+  const marketA = noScoreOf(waited, "market-chan", "market-model-a");
+  assert.ok(marketA, "a priced unlisted model is drawn (no board score: the no-score band)");
+  // The marketplace feed wins over the CLI price here: 2/8 direct at 50% off.
+  assert.equal(marketA.price.input, 1);
+  assert.equal(marketA.price.output, 4);
+  assert.equal(marketA.price.cache_read, 0.05);
+  assert.equal(marketA.price.cache_write, 1);
+  assert.equal(marketA.market.discount, 50);
+  assert.equal(marketA.market.liveDiscount, 70);
+  assert.equal(marketA.market.sellers, 3);
+  const marketB = noScoreOf(waited, "market-chan", "market-model-b");
+  assert.ok(marketB, "no trusted discount: the CLI price stays");
+  assert.equal(marketB.price.input, 3, "the market's zero discount is no price, not a free one");
+  const marketFree = noScoreOf(waited, "market-chan", "market-free");
+  assert.ok(marketFree && marketFree.free === true, "a free unlisted model goes in the free column");
+  assert.ok(!noScoreOf(waited, "market-chan", "market-unknown"), "a model magpie knows no price of is not drawn");
+  assert.ok(waited.warnings.some((warning: string) => warning.includes("拿不到价格")), "the page says one model had no price");
+  assert.ok(waited.cacheDates.unlisted, "the unlisted prices carry their own cache date");
+  const callsAfterFill = (await readFile(stubLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(callsAfterFill.length, 4, "one magpie model price call a model");
+  await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  const callsAfterSecondChart = (await readFile(stubLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(callsAfterSecondChart.length, callsAfterFill.length, "a chart request with a fresh cache calls the CLI none");
+  const unlistedGroupPreview = await post("/api/group/preview", { group: "g1", provider: "market-chan", model: "market-model-a", mode: "append" });
+  assert.equal(unlistedGroupPreview.ok, true, unlistedGroupPreview.error);
+  assert.ok(unlistedGroupPreview.after.includes("market-chan/market-model-a"), "an unlisted model can be written into a group");
+  check("1e unlisted providers drawn with CLI prices, filled in the background", {
+    pendingSeen, modelCount: marketChip.modelCount, price: marketA.price, calls: callsAfterFill.length,
+  });
+
+  // 1f: the marketplace's trusted-seller price is written back into magpie's
+  // own model prices (routing=cheap and the Usage page read those), through
+  // the real CLI in the sandbox, and only what changed is written.
+  let synced = await post("/api/market/sync");
+  const syncDeadline = Date.now() + 20_000;
+  while (synced.error && Date.now() < syncDeadline) {
+    await Bun.sleep(200);
+    synced = await post("/api/market/sync");
+  }
+  assert.ok(!synced.error, synced.error);
+  assert.equal(synced.total, 1, "only market-model-a has a trusted offer to sync");
+  assert.equal(synced.wrote, 1);
+  let syncSettings: any = {};
+  try { syncSettings = JSON.parse(await readFile(join(sandboxRoot, "magpie/settings.json"), "utf8")); } catch { /* no settings */ }
+  const marketWritten = syncSettings.modelPrices?.["market-chan/market-model-a"];
+  assert.ok(marketWritten, "the trusted price reached magpie's model prices");
+  assert.deepEqual([marketWritten.input, marketWritten.output], [1, 4]);
+  const again = await post("/api/market/sync");
+  assert.equal(again.wrote, 0, "a second sync writes nothing when nothing changed");
+  const chartWithSync = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  assert.ok(chartWithSync.marketSync, "the chart says when the prices were written");
+  check("1f marketplace trusted price synced into magpie model prices", {
+    total: synced.total, wrote: synced.wrote, secondWrote: again.wrote, price: [marketWritten.input, marketWritten.output],
   });
 
   // 1b: every point / no-score entry carries its lab (vendor); known model-id

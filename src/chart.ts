@@ -65,6 +65,7 @@ export interface NoScorePoint {
   match: { kind: string; confirmed: boolean; model: string } | null;
   releaseDate: string;
   quotaMultiplier: number | null;
+  market?: { discount: number; liveDiscount: number | null; sellers: number; ttftMs: number | null };
 }
 
 export interface ChartLink {
@@ -96,6 +97,8 @@ export interface ChartData {
   cacheDates: Record<string, string>;
   /** a background price fill for the unlisted providers, when one runs */
   unlistedPending?: { providers: string[]; total: number; done: number };
+  /** the marketplace price writer's last run, when one is configured */
+  marketSync?: { at: string; wrote: number; total: number; providers: string[]; error?: string };
   warnings: string[];
   freeColumn: boolean;
 }
@@ -205,6 +208,7 @@ function priceWithBlend(price: Price, vector: { input: number; output: number; c
 export async function computeChart(paths: Paths = resolvePaths(), store = new DataStore(paths), params: ChartParams = {}): Promise<ChartData> {
   const state = await readState(paths);
   const data: DataBundle = await store.ensure();
+  const syncStatus = store.syncStatus?.() ?? null;
   const aliases = (await readJson<Record<string, AliasEntry>>(paths.aliasesFile)) ?? {};
   const groups = readGroups(paths);
   const usageRows = await readUsageLines(paths);
@@ -274,6 +278,7 @@ export async function computeChart(paths: Paths = resolvePaths(), store = new Da
       groups: groupIds,
       releaseDate,
       quotaMultiplier,
+      ...(gateway.market ? { market: gateway.market } : {}),
     };
     let made = false;
     if (index && match) {
@@ -431,6 +436,7 @@ export async function computeChart(paths: Paths = resolvePaths(), store = new Da
     cacheDates: data.cacheDates,
     warnings,
     ...(data.unlistedPending ? { unlistedPending: data.unlistedPending } : {}),
+    ...(syncStatus ? { marketSync: syncStatus } : {}),
     freeColumn: true,
   };
 }

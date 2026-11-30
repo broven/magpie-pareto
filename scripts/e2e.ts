@@ -88,7 +88,7 @@ try {
   const providers = new Set(c1.points.map((point: any) => point.provider));
   assert.deepEqual([...providers].sort(), ["chan-a", "chan-b", "grant-chan"]);
   assert.ok(c1.points.every((point: any) => !point.model.startsWith("group/") && !point.model.startsWith("auto/")));
-  assert.ok(c1.noScore.every((item: any) => ["chan-a", "chan-b", "mock-chan"].includes(item.provider)));
+  assert.ok(c1.noScore.every((item: any) => ["chan-a", "chan-b", "mock-chan", "market-chan"].includes(item.provider)));
   assert.ok(!c1.points.some((point: any) => point.model === "no-price"));
   assert.equal(c1.boards.length, 10, "8 RAP boards plus ECI and SWE");
   check("1 only /v1/models provider/model entries; group and auto skipped", {
@@ -116,10 +116,17 @@ try {
     data.noScore.find((item: any) => item.provider === provider && item.model === model);
   const marketA = noScoreOf(waited, "market-chan", "market-model-a");
   assert.ok(marketA, "a priced unlisted model is drawn (no board score: the no-score band)");
-  assert.equal(marketA.price.input, 1.5);
-  assert.equal(marketA.price.output, 6);
-  assert.equal(marketA.price.cache_read, 0.15);
-  assert.equal(marketA.price.cache_write, 1.5);
+  // The marketplace feed wins over the CLI price here: 2/8 direct at 50% off.
+  assert.equal(marketA.price.input, 1);
+  assert.equal(marketA.price.output, 4);
+  assert.equal(marketA.price.cache_read, 0.05);
+  assert.equal(marketA.price.cache_write, 1);
+  assert.equal(marketA.market.discount, 50);
+  assert.equal(marketA.market.liveDiscount, 70);
+  assert.equal(marketA.market.sellers, 3);
+  const marketB = noScoreOf(waited, "market-chan", "market-model-b");
+  assert.ok(marketB, "no trusted discount: the CLI price stays");
+  assert.equal(marketB.price.input, 3, "the market's zero discount is no price, not a free one");
   const marketFree = noScoreOf(waited, "market-chan", "market-free");
   assert.ok(marketFree && marketFree.free === true, "a free unlisted model goes in the free column");
   assert.ok(!noScoreOf(waited, "market-chan", "market-unknown"), "a model magpie knows no price of is not drawn");
@@ -135,6 +142,31 @@ try {
   assert.ok(unlistedGroupPreview.after.includes("market-chan/market-model-a"), "an unlisted model can be written into a group");
   check("1e unlisted providers drawn with CLI prices, filled in the background", {
     pendingSeen, modelCount: marketChip.modelCount, price: marketA.price, calls: callsAfterFill.length,
+  });
+
+  // 1f: the marketplace's trusted-seller price is written back into magpie's
+  // own model prices (routing=cheap and the Usage page read those), through
+  // the real CLI in the sandbox, and only what changed is written.
+  let synced = await post("/api/market/sync");
+  const syncDeadline = Date.now() + 20_000;
+  while (synced.error && Date.now() < syncDeadline) {
+    await Bun.sleep(200);
+    synced = await post("/api/market/sync");
+  }
+  assert.ok(!synced.error, synced.error);
+  assert.equal(synced.total, 1, "only market-model-a has a trusted offer to sync");
+  assert.equal(synced.wrote, 1);
+  let syncSettings: any = {};
+  try { syncSettings = JSON.parse(await readFile(join(sandboxRoot, "magpie/settings.json"), "utf8")); } catch { /* no settings */ }
+  const marketWritten = syncSettings.modelPrices?.["market-chan/market-model-a"];
+  assert.ok(marketWritten, "the trusted price reached magpie's model prices");
+  assert.deepEqual([marketWritten.input, marketWritten.output], [1, 4]);
+  const again = await post("/api/market/sync");
+  assert.equal(again.wrote, 0, "a second sync writes nothing when nothing changed");
+  const chartWithSync = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  assert.ok(chartWithSync.marketSync, "the chart says when the prices were written");
+  check("1f marketplace trusted price synced into magpie model prices", {
+    total: synced.total, wrote: synced.wrote, secondWrote: again.wrote, price: [marketWritten.input, marketWritten.output],
   });
 
   // 1b: every point / no-score entry carries its lab (vendor); known model-id

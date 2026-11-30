@@ -10,6 +10,7 @@ import { readState, writeState, keyOf, type ParetoState, type Subscription } fro
 import { applySubscription, planSnapshotFor, previewSubscription, subscriptionProviders } from "./subscription";
 import { applyGroup, previewGroup } from "./groups";
 import { resolveMagpieBin, type ServiceOptions } from "./magpie";
+import { startMarketSync } from "./market-sync";
 
 export type { ServiceOptions };
 
@@ -323,6 +324,10 @@ function makeFetch(paths: Paths, store: DataStore, magpieBin: string) {
         const result = await applyGroup(paths, group, provider, model, parseMode(body?.mode), body?.dryRun !== false, magpieBin);
         return json(result, result.ok ? 200 : 400);
       }
+      if (method === "POST" && url.pathname === "/api/market/sync") {
+        if (!store.syncRun) return failure(400, "没有配置市场价同步");
+        return json(await store.syncRun());
+      }
       if (method === "GET" && url.pathname === "/api/meta") {
         const data = await store.ensure();
         const state = await readState(paths);
@@ -349,6 +354,9 @@ export async function startService(options: ServiceOptions = {}): Promise<Runnin
   const paths = resolvePaths();
   const bin = resolveMagpieBin(options);
   const store = new DataStore(paths, bin);
+  const sync = startMarketSync(paths, bin);
+  store.syncStatus = sync.status;
+  store.syncRun = sync.runNow;
   const handle = makeFetch(paths, store, bin);
   const requested = Number.isInteger(options.port) && options.port! >= 0 ? options.port! : 3498;
   for (;;) {

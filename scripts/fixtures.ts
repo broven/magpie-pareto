@@ -67,6 +67,11 @@ exec "$PARETO_STUB_REAL" "$@"
 `);
   await chmod(stubBin, 0o755);
 
+  // The marketplace feed: one channel's public JSON, priced in micro-USD per
+  // 1M tokens (2000000 = $2/MTok) with a trusted-seller discount.
+  const marketJSON = join(temp, "market.json");
+  await cp(join(root, "fixtures/market.json"), marketJSON);
+
   await cp(join(root, "fixtures/providers.json"), join(configDir, "providers.json"));
   await cp(join(root, "fixtures/plugin-providers.json"), join(configDir, "plugin-providers.json"));
   await cp(join(root, "fixtures/providers.json"), join(sandboxRoot, "magpie/providers.json"));
@@ -136,6 +141,10 @@ exec "$PARETO_STUB_REAL" "$@"
       PARETO_MAGPIE_BIN: stubBin,
       PARETO_STUB_LOG: stubLog,
       PARETO_STUB_REAL: realMagpie,
+      PARETO_MARKET_URL: marketJSON,
+      PARETO_MARKET_PROVIDERS: "market-chan",
+      PARETO_SYNC_FIRST_MS: "600",
+      PARETO_SYNC_EVERY_MS: String(3600_000),
     },
     stdout: "pipe",
     stderr: "pipe",

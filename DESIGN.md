@@ -35,7 +35,7 @@
   - 隐藏的模型（`hiddenModels`）
   - 额度倍率（`quotaMultipliers`，键 `provider/model`，用于免费列内的横向排位）
 - 缓存目录：`~/.config/magpie/pareto/cache/`。
-- 所有外部路径和 URL 都能用环境变量覆盖，供 E2E 用：`PARETO_PORT`、`MAGPIE_ADDR`、`PARETO_CONFIG_DIR`（默认 `~/.config/magpie`）、`PARETO_MODELS_JSON`、`PARETO_RAP_URL`、`PARETO_EPOCH_URL`、`PARETO_STATE_DIR`、`PARETO_MAGPIE_ENV`（JSON，写回时传给 magpie CLI 的环境，同 intent-lab）、`PARETO_MAGPIE_BIN`（E2E 的假 CLI：`model price` 走 fixtures，其余命令转给真的 magpie）。
+- 所有外部路径和 URL 都能用环境变量覆盖，供 E2E 用：`PARETO_PORT`、`MAGPIE_ADDR`、`PARETO_CONFIG_DIR`（默认 `~/.config/magpie`）、`PARETO_MODELS_JSON`、`PARETO_RAP_URL`、`PARETO_EPOCH_URL`、`PARETO_STATE_DIR`、`PARETO_MAGPIE_ENV`（JSON，写回时传给 magpie CLI 的环境，同 intent-lab）、`PARETO_MAGPIE_BIN`（E2E 的假 CLI：`model price` 走 fixtures，其余命令转给真的 magpie）、`PARETO_MARKET_URL`（市场行情 JSON，默认 Surplus 的公开 `/api/markets`；E2E 指向 fixture 文件）、`PARETO_MARKET_PROVIDERS`（哪些 provider 是市场渠道，默认 `surplus-intelligence`）、`PARETO_SYNC`（`off` 关掉价格写回）、`PARETO_SYNC_FIRST_MS` / `PARETO_SYNC_EVERY_MS`。
 - magpie 可执行文件的查找顺序：`options.magpieBin` → `PARETO_MAGPIE_BIN` → PATH 里的 `magpie` → `/Applications/magpie.app/Contents/MacOS/magpie`。
 
 ## 数据源
@@ -52,6 +52,13 @@
      - 一条模型一个进程（约 1–2 秒），所以**永不让图表请求等它**：价格缓存在 `cache/unlisted-prices.json`（`{fetchedAt, data:{prices}}`，键 `provider/model`，值 `{input,output,cache_read,cache_write}` 或 `null`），24 小时；缓存缺失、过期或有新模型时在后台补，`/api/chart` 里带 `unlistedPending: {providers, total, done}` 告诉页面进度，页面每 20 秒自己再拉一次直到填完。没有价格的模型不进图（渠道 chip 的模型数也只算有价格的）。
      - 这类模型没有 `reasoning_levels` 可读，`reasoningLevels` 记空数组，分数按「渠道没声明 effort」的规则取榜单最高分。
      - 渠道 chip 上标 `unlisted: true`（虚线边框），tooltip 说明它为什么不在 `/v1/models` 里。
+   - **市场渠道的真实价**（2026-11-30 加）。Surplus 是开放市场：`/v1/models` 和 `magpie model price` 给的是「直连标价」（reference），真实成交价是卖家在标价上打的折扣，只有市场自己知道。它的公开行情（**无需 key**）是真相源：
+     - `GET https://api.surplusintelligence.ai/api/markets`（缓存 30s，约 1.6MB）：每个模型的 `direct_input/output_per_1m`（直连标价，微美元/1M）、`best_input/output_per_1m`（最低卖价）、`best_live_discount_pct` / `median_live_discount_pct` / `best_trusted_offer_discount_pct`、`num_sellers`、`ttft_p50_ms` 等。它只列 500 个有交易行情的模型。
+     - `GET /api/markets/<model>`：单个模型的订单簿（每个报价的价、折扣、`trusted`、可用性、容量）和 `recent_fills`（真实成交的 `cost_usd` vs `direct_cost_usd`）。
+     - `GET /api/markets/feed`：实时成交。`GET /v1/prices`：各第三方 provider 的参考价（不含折扣）。
+     - **图上按可信卖家价画**（2026-11-30 用户定：可信 = 默认信任策略下真买得到）：`可信价 = 直连标价 × (1 − best_trusted_offer_discount_pct/100)`；cache read 按 `best_cache_read / best_input` 的比例缩放，cache write 取 input；没有可信折扣（缺字段或 0）的行不算价，回落到 CLI 价。tooltip 里给出可信折扣、最低（含不可信）折扣和卖家数。
+     - 这一层优先于「只在路由组里的渠道」的 CLI 价：市场价到手就不用等后台 `model price`。
+     - **写回**（`src/market-sync.ts`）：每 20 分钟（启动 5s 后一次）把变化的可信价用 `magpie model price <provider>/<model> in,out,cache read,cache write` 写进 magpie 的用户价，好让 `routing=cheap` 与用量成本按真实价算；只写与上次差超过 1%（或 $0.0001）的，状态存 `pareto/market-sync.json`，`POST /api/market/sync` 可立即同步。它不发明价格、不删除价格；代价是会覆盖你手动给这些模型设的价（与 magpie-wokey 插件的约定相同）。
 2. **官方价**：models.dev 目录。路径取 `PARETO_MODELS_JSON`，没设就依次找 `~/.cache/magpie/models.json`、`~/.cache/opencode/models.json`。
    - 按厂商 provider 找同 id 的模型（deepseek、zhipuai、moonshotai、openai、anthropic、alibaba、xiaomi、minimax、google、xai……；id 规范化方式同下文的匹配规则）。
    - `cost{input,output,cache_read,cache_write}` 的单位是 USD/MTok。只用于订阅计算器和系列判断（`release_date` / `family`），**不画到图上**。
@@ -210,7 +217,10 @@ effort 名对齐也走这套流程。magpie 的 effort 有 low、medium、high�
   - `profiles[]`
   - `cacheDates`（含 `unlisted`：未列出渠道价的时间）
   - `unlistedPending`：`{providers, total, done}`，后台取价还在跑时才有
+  - `marketSync`：`{at, wrote, total, providers, error?}`，价格写回的上一次结果
+  - `points[]` / `noScore[]` 的市场渠道点带 `market: {discount, liveDiscount, sellers, ttftMs}`
 - `POST /api/refresh`：手动刷新数据源。
+- `POST /api/market/sync`：立刻把市场可信价写回 magpie，返回 `{at, wrote, total, providers, error?}`。
 - `GET/POST /api/state/*`：读写用户状态，包括别名覆盖、手动分数、存疑标记、系列修正、LLM 模型、确认或驳回 AI 猜测、`hiddenProviders`、`hiddenModels`。
   - `POST /api/state/alias`：body `{model, boardModel}`；`boardModel` 为空表示删除这条人工映射。
   - `POST /api/state/providers`：body `{provider, hidden}`，切换渠道显示/隐藏。
@@ -238,6 +248,7 @@ effort 名对齐也走这套流程。magpie 的 effort 有 low、medium、high�
   - 用 `fixtures/` 里的测试数据启动 service，包括：一个假的 `/v1/models` 服务、providers.json、usage.jsonl、models.json 片段、site.json 片段、Epoch 的 zip 片段。
   - 逐条断言并输出 `PASS <label>`，最后一行输出 `E2E PASS`，并在 `artifacts/` 下写一份 JSON 报告。至少要覆盖：
     1. 只出现 `/v1/models` 里的 provider/model，group 和 auto 被跳过；`unlisted` 的 provider 不在 `/v1/models` 里，但图上照样有（见 1e）
+    1f. 市场行情：可信价覆盖 CLI 价（直连 2/8、可信 50% → 1/4，cache read 按比例），0 折扣不算价；价格写回在沙盒里用真 CLI 执行、第二次同步写 0 个
     1e. 只在路由组里的渠道：按 `magpie model price` 的价上图并标 `unlisted`，免费价进免费列，CLI 说没价格的模型不画；后台补价，缓存热了以后不再调 CLI
     2. 合成价：对一个手算过的点，在「全部」「某个组」「3:1」三种画像下分别核对，误差小于 1e-9
     3. cache 价缺失时按 input 价计算

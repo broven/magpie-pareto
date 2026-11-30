@@ -366,6 +366,9 @@ function tooltipRows(point) {
     ["cache read", `$${fmt(point.price.cache_read)} / MTok`],
     ["cache write", `$${fmt(point.price.cache_write)} / MTok`],
     ["合成价", point.free ? "免费额度" : `$${fmt(point.price.blended)} / MTok`],
+    ...(point.market
+      ? [["市场价", `可信卖家 ${fmt(point.market.discount, 2)}% off${point.market.liveDiscount != null ? `（最低 ${fmt(point.market.liveDiscount, 2)}% off` : ""}${point.market.liveDiscount != null ? `，${point.market.sellers} 个卖家）` : ""}`]]
+      : []),
     ["分数", `${fmt(point.score, 2)}（${point.scoreSource}）`],
     ["匹配", point.match ? `${MATCH_LABEL[point.match.kind] ?? point.match.kind}${point.match.confirmed ? "" : " · 未确认"}` : "—"],
   ];
@@ -672,9 +675,13 @@ async function loadChart() {
       ? `${data.board.name} · 快照 ${data.board.snapshot} · ${data.points.length} 个点 · 画像 ${data.profile.label}`
       : "没有榜单数据";
     const dates = data.cacheDates ?? {};
+    const sync = data.marketSync;
     $("#cache-dates").textContent = [
       `缓存：models.dev ${fmtDate(dates.models)} · RAP ${fmtDate(dates.rap)} · Epoch ${fmtDate(dates.epoch)} · 网关 ${fmtDate(dates.gateway)}`,
       dates.unlisted ? `未列出渠道价 ${fmtDate(dates.unlisted)}` : "",
+      dates.market ? `市场价 ${fmtDate(dates.market)}` : "",
+      sync && sync.at ? `市场价已写回 magpie ${sync.wrote}/${sync.total}（${fmtDate(sync.at)}）` : "",
+      sync?.error ? `市场价同步失败：${sync.error}` : "",
     ].filter(Boolean).join(" · ");
     const warnings = data.warnings ?? [];
     $("#warnings").hidden = warnings.length === 0;

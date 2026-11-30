@@ -1,0 +1,28 @@
+{
+  "markets": [
+    {
+      "model": "market-model-a",
+      "direct_input_per_1m": 2000000,
+      "direct_output_per_1m": 8000000,
+      "best_input_per_1m": 1000000,
+      "best_output_per_1m": 4000000,
+      "best_cache_read_per_1m": 50000,
+      "best_trusted_offer_discount_pct": 50,
+      "best_live_discount_pct": 70,
+      "num_sellers": 3,
+      "ttft_p50_ms": 1200
+    },
+    {
+      "model": "market-model-b",
+      "direct_input_per_1m": 3000000,
+      "direct_output_per_1m": 12000000,
+      "best_input_per_1m": 3000000,
+      "best_output_per_1m": 12000000,
+      "best_cache_read_per_1m": 300000,
+      "best_trusted_offer_discount_pct": 0,
+      "best_live_discount_pct": 20,
+      "num_sellers": 1,
+      "ttft_p50_ms": null
+    }
+  ]
+}

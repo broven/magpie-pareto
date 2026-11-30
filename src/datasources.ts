@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { resolvePaths, type Paths } from "./config";
 import { fetchBytes, fetchText, isStale, nowIso, readJson, readText, atomicWriteJson } from "./util";
 import { resolveMagpieBin, runMagpie } from "./magpie";
+import { MarketCache, type MarketPrice } from "./market";
 import { unzipEntries } from "./zip";
 import { normalizeModelId, stripProvider } from "./normalize";
 
@@ -13,6 +14,15 @@ export interface Price {
   cache_write: number;
 }
 
+/** The marketplace quote behind a channel's price: the chart shows the
+ * trusted-seller price, and the tooltip says how deep the discount goes. */
+export interface MarketQuote {
+  discount: number;
+  liveDiscount: number | null;
+  sellers: number;
+  ttftMs: number | null;
+}
+
 export interface GatewayModel {
   provider: string;
   model: string;
@@ -20,6 +30,8 @@ export interface GatewayModel {
   pricing: Price | null;
   freeMarked: boolean;
   reasoningLevels: string[];
+  /** set when a marketplace feed priced this row, not the gateway */
+  market?: MarketQuote;
 }
 
 export interface CatalogModel {
@@ -100,6 +112,8 @@ export interface DataBundle {
   warnings: string[];
   /** a price fill still running for the unlisted providers, when there is one */
   unlistedPending?: UnlistedPending;
+  /** when a marketplace feed last priced its channel, "" when there is none */
+  marketFetchedAt?: string;
 }
 
 const CACHE_FILES = {
@@ -401,6 +415,21 @@ export function readUnlistedProviders(paths: Paths): UnlistedProvider[] {
   }
 }
 
+/** One provider's exposed models, whichever way it is set up (a marketplace
+ * channel is unlisted, a plain one is not): the price writer needs the list
+ * regardless. */
+export function readProviderModels(paths: Paths, providerID: string): string[] {
+  try {
+    const raw = JSON.parse(readFileSync(paths.providersFile, "utf8"));
+    for (const provider of Array.isArray(raw?.providers) ? raw.providers : []) {
+      if (!provider || typeof provider !== "object" || String(provider.id ?? "") !== providerID) continue;
+      if (provider.off === true || provider.noModels === true) return [];
+      return Array.isArray(provider.models) ? provider.models.map(String).filter(Boolean) : [];
+    }
+  } catch { /* no providers file: nothing to write */ }
+  return [];
+}
+
 const PRICE_HEAD = /\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)\s+per\s+1M\s+in\/out/i;
 const PRICE_CACHE_READ = /\bcache read \$([0-9]+(?:\.[0-9]+)?)/i;
 const PRICE_CACHE_WRITE = /\bcache write \$([0-9]+(?:\.[0-9]+)?)/i;
@@ -426,7 +455,7 @@ export function parsePriceOutput(stdout: string): Price | null {
   };
 }
 
-async function eachLimited<T>(items: T[], limit: number, job: (item: T) => Promise<void>): Promise<void> {
+export async function eachLimited<T>(items: T[], limit: number, job: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) {
@@ -445,10 +474,16 @@ export class DataStore {
   private refreshing: Promise<{ warnings: string[] }> | null = null;
   private unlistedRefresh: Promise<{ prices: Record<string, Price | null> }> | null = null;
   private unlistedPending: UnlistedPending | null = null;
+  private marketCache: MarketCache;
+  /** the price writer's last run, and how to run it now, set by the service
+   * (market-sync.ts) */
+  syncStatus: (() => { at: string; wrote: number; total: number; providers: string[]; error?: string } | null) | null = null;
+  syncRun: (() => Promise<unknown>) | null = null;
 
-  constructor(paths: Paths = resolvePaths(), bin: string = resolveMagpieBin()) {
+  constructor(paths: Paths = resolvePaths(), bin: string = resolveMagpieBin(), market: MarketCache = new MarketCache()) {
     this.paths = paths;
     this.bin = bin;
+    this.marketCache = market;
   }
 
   private async refreshCatalog(): Promise<CatalogData> {
@@ -604,6 +639,24 @@ export class DataStore {
       if (!gateway.length) warnings.push(`gateway: ${error?.message ?? error}`);
       else warnings.push(`gateway: 使用缓存（${error?.message ?? error}）`);
     }
+    // Marketplace channels: what a request really costs there is the trusted
+    // seller's offer, a discount on the reference price the gateway reports.
+    let marketFetchedAt = "";
+    const market = new Map<string, Map<string, MarketPrice>>();
+    try {
+      const quoted = await this.marketCache.prices(this.paths);
+      marketFetchedAt = quoted.fetchedAt;
+      for (const [provider, prices] of quoted.byProvider) market.set(provider, prices);
+      for (const model of gateway) {
+        const price = market.get(model.provider)?.get(model.model.toLowerCase());
+        if (!price) continue;
+        model.pricing = { input: price.input, output: price.output, cache_read: price.cache_read, cache_write: price.cache_write };
+        model.market = { discount: price.discount, liveDiscount: price.liveDiscount, sellers: price.sellers, ttftMs: price.ttftMs };
+      }
+    } catch (error: any) {
+      warnings.push(`market: ${error?.message ?? error}`);
+    }
+
     // The providers /v1/models leaves out: same chart, same axis, priced
     // through the CLI as the gateway prices them.
     let unlistedFetchedAt = "";
@@ -621,13 +674,19 @@ export class DataStore {
             const id = `${provider.id}/${model}`;
             if (seen.has(id)) continue;
             seen.add(id);
+            const price = market.get(provider.id)?.get(model.toLowerCase());
             gateway.push({
               provider: provider.id,
               model,
               id,
-              pricing: priced.prices[id] ?? null,
+              pricing: price
+                ? { input: price.input, output: price.output, cache_read: price.cache_read, cache_write: price.cache_write }
+                : priced.prices[id] ?? null,
               freeMarked: false,
               reasoningLevels: [],
+              ...(price
+                ? { market: { discount: price.discount, liveDiscount: price.liveDiscount, sellers: price.sellers, ttftMs: price.ttftMs } }
+                : {}),
             });
           }
         }
@@ -647,8 +706,10 @@ export class DataStore {
         epoch: epoch.fetchedAt,
         gateway: gatewayFetchedAt,
         ...(unlistedFetchedAt ? { unlisted: unlistedFetchedAt } : {}),
+        ...(marketFetchedAt ? { market: marketFetchedAt } : {}),
       },
       warnings,
+      ...(marketFetchedAt ? { marketFetchedAt } : {}),
       ...(unlistedPending ? { unlistedPending } : {}),
     };
   }

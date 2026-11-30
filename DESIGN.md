@@ -35,8 +35,8 @@
   - 隐藏的模型（`hiddenModels`）
   - 额度倍率（`quotaMultipliers`，键 `provider/model`，用于免费列内的横向排位）
 - 缓存目录：`~/.config/magpie/pareto/cache/`。
-- 所有外部路径和 URL 都能用环境变量覆盖，供 E2E 用：`PARETO_PORT`、`MAGPIE_ADDR`、`PARETO_CONFIG_DIR`（默认 `~/.config/magpie`）、`PARETO_MODELS_JSON`、`PARETO_RAP_URL`、`PARETO_EPOCH_URL`、`PARETO_STATE_DIR`、`PARETO_MAGPIE_ENV`（JSON，写回时传给 magpie CLI 的环境，同 intent-lab）。
-- magpie 可执行文件的查找顺序：`options.magpieBin` → PATH 里的 `magpie` → `/Applications/magpie.app/Contents/MacOS/magpie`。
+- 所有外部路径和 URL 都能用环境变量覆盖，供 E2E 用：`PARETO_PORT`、`MAGPIE_ADDR`、`PARETO_CONFIG_DIR`（默认 `~/.config/magpie`）、`PARETO_MODELS_JSON`、`PARETO_RAP_URL`、`PARETO_EPOCH_URL`、`PARETO_STATE_DIR`、`PARETO_MAGPIE_ENV`（JSON，写回时传给 magpie CLI 的环境，同 intent-lab）、`PARETO_MAGPIE_BIN`（E2E 的假 CLI：`model price` 走 fixtures，其余命令转给真的 magpie）。
+- magpie 可执行文件的查找顺序：`options.magpieBin` → `PARETO_MAGPIE_BIN` → PATH 里的 `magpie` → `/Applications/magpie.app/Contents/MacOS/magpie`。
 
 ## 数据源
 
@@ -46,6 +46,12 @@
    - `reasoning_levels` 是这个渠道上该模型支持的 effort。
    - 这个价格已经叠加了用户的 `modelPrices`、插件价和峰谷价，它就是真相源。不要自己去读 `settings.json` 重算。
    - 免费的判定：四个价格全为 0 或缺失，并且 `/v1/models` 或插件 provider 缓存（`plugin-providers.json` 的 `free`）标了免费。只要四价全为 0，就画进免费列。
+   - **只用在路由组里的渠道也要画**（2026-11-30 加）。magpie 里设了「只在路由组使用」（providers.json 的 `unlisted: true`）的 provider，`/v1/models` 不列它的模型（开放市场类渠道，例如 Surplus，整个 provider 都这样），但它的模型照样能调：按 `provider/model` 直呼，或作为路由组成员。只画 `/v1/models` 会正好漏掉做比价时最想看的那些报价，所以：
+     - 模型清单取 `providers.json` 的 `providers[].models`（`unlisted: true`、没 `off`/`noModels`、清单非空的），**只取有价格的**。
+     - 价格逐条问 CLI：`magpie model price <provider>/<model>`。这是同一个 `EffectivePrice`，只是换了个出口；**不要自己读 `settings.json` + catalog 重算**。解析：第一行 `$<in>/$<out> per 1M in/out`，第二行 `cache read $…` 和 `cache write $…`（5 分钟档，`$5 (5 min), $8 (1 hour)` 取第一个）；`no price is known for it` 视为没有价格。
+     - 一条模型一个进程（约 1–2 秒），所以**永不让图表请求等它**：价格缓存在 `cache/unlisted-prices.json`（`{fetchedAt, data:{prices}}`，键 `provider/model`，值 `{input,output,cache_read,cache_write}` 或 `null`），24 小时；缓存缺失、过期或有新模型时在后台补，`/api/chart` 里带 `unlistedPending: {providers, total, done}` 告诉页面进度，页面每 20 秒自己再拉一次直到填完。没有价格的模型不进图（渠道 chip 的模型数也只算有价格的）。
+     - 这类模型没有 `reasoning_levels` 可读，`reasoningLevels` 记空数组，分数按「渠道没声明 effort」的规则取榜单最高分。
+     - 渠道 chip 上标 `unlisted: true`（虚线边框），tooltip 说明它为什么不在 `/v1/models` 里。
 2. **官方价**：models.dev 目录。路径取 `PARETO_MODELS_JSON`，没设就依次找 `~/.cache/magpie/models.json`、`~/.cache/opencode/models.json`。
    - 按厂商 provider 找同 id 的模型（deepseek、zhipuai、moonshotai、openai、anthropic、alibaba、xiaomi、minimax、google、xai……；id 规范化方式同下文的匹配规则）。
    - `cost{input,output,cache_read,cache_write}` 的单位是 USD/MTok。只用于订阅计算器和系列判断（`release_date` / `family`），**不画到图上**。
@@ -148,6 +154,7 @@
 
 **「名称匹配」面板**：
 - 主体是一张表，列出当前榜单下没有匹配到任何榜单模型的 magpie 模型（match 为 null；按模型 id 去重，注明它出现在哪些渠道）。每行一个输入框，带当前榜单全部模型名的 datalist 自动补全；保存后调 `/api/state/alias` 写人工映射并刷新图。
+- 开放市场类渠道会带来几百个模型，所以表默认只画前 40 行，其余收在「展开全部 N 个」按钮后面（展开状态在下一次加载时复位）。
 - 另列「已有人工映射」，显示 `原名 → 榜单名`，每条可删除（`boardModel` 为空即删除）。
 - 已匹配但当前榜单没分的模型仍在「无分数」带里，不在这张表里。
 - 原 LLM 输入框挪到面板下方，标题「可选：让 LLM 自动猜未匹配的模型」，placeholder 说明填 magpie 里的模型或路由组（如 `group/light`）。AI 猜测的确认/驳回列表保留。
@@ -194,14 +201,15 @@ effort 名对齐也走这套流程。magpie 的 effort 有 low、medium、high�
   - `points[]`：`{provider, model, series, effort, price{input,output,cache_read,cache_write,blended}, free, score, scoreSource, harness, match:{kind:"manual"|"fuzzy"|"llm", confirmed}, suspect, oldGen, groups[], quotaMultiplier}`
   - `noScore[]` 同样带 `quotaMultiplier`（未设置时为 `null`）
   - `noScore[]`
-  - `providers[]`：`{id, name, modelCount, hidden}`，包含所有有价格的渠道（含隐藏的）
+  - `providers[]`：`{id, name, modelCount, hidden, unlisted?}`，包含所有有价格的渠道（含隐藏的和只在路由组里的）
   - `boardModels[]`：当前榜单的全部模型名（名称匹配的 datalist 用）
   - `unmatched[]`：`{model, providers[]}`，当前榜单下 match 为 null 的 magpie 模型
   - `hiddenModels[]`：`{model, providers[]}`，已隐藏的模型及其出现的渠道，供恢复用
   - `aliases[]`：`{model, boardModel}`，state 里已有人工映射
   - `boards[]`（含 snapshot 日期）
   - `profiles[]`
-  - `cacheDates`
+  - `cacheDates`（含 `unlisted`：未列出渠道价的时间）
+  - `unlistedPending`：`{providers, total, done}`，后台取价还在跑时才有
 - `POST /api/refresh`：手动刷新数据源。
 - `GET/POST /api/state/*`：读写用户状态，包括别名覆盖、手动分数、存疑标记、系列修正、LLM 模型、确认或驳回 AI 猜测、`hiddenProviders`、`hiddenModels`。
   - `POST /api/state/alias`：body `{model, boardModel}`；`boardModel` 为空表示删除这条人工映射。
@@ -229,7 +237,8 @@ effort 名对齐也走这套流程。magpie 的 effort 有 low、medium、high�
 - `bun run e2e`：
   - 用 `fixtures/` 里的测试数据启动 service，包括：一个假的 `/v1/models` 服务、providers.json、usage.jsonl、models.json 片段、site.json 片段、Epoch 的 zip 片段。
   - 逐条断言并输出 `PASS <label>`，最后一行输出 `E2E PASS`，并在 `artifacts/` 下写一份 JSON 报告。至少要覆盖：
-    1. 只出现 `/v1/models` 里的 provider/model，group 和 auto 被跳过
+    1. 只出现 `/v1/models` 里的 provider/model，group 和 auto 被跳过；`unlisted` 的 provider 不在 `/v1/models` 里，但图上照样有（见 1e）
+    1e. 只在路由组里的渠道：按 `magpie model price` 的价上图并标 `unlisted`，免费价进免费列，CLI 说没价格的模型不画；后台补价，缓存热了以后不再调 CLI
     2. 合成价：对一个手算过的点，在「全部」「某个组」「3:1」三种画像下分别核对，误差小于 1e-9
     3. cache 价缺失时按 input 价计算
     4. 免费点进免费列

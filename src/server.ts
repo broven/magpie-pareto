@@ -347,8 +347,8 @@ export interface RunningService {
 
 export async function startService(options: ServiceOptions = {}): Promise<RunningService> {
   const paths = resolvePaths();
-  const store = new DataStore(paths);
   const bin = resolveMagpieBin(options);
+  const store = new DataStore(paths, bin);
   const handle = makeFetch(paths, store, bin);
   const requested = Number.isInteger(options.port) && options.port! >= 0 ? options.port! : 3498;
   for (;;) {

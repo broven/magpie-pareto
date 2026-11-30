@@ -1,7 +1,7 @@
 // Starts the fixture stack the E2E, UI shot and frame check share: a fake
 // magpie gateway, a temp magpie config (providers/usage/plugin cache), a
 // temp state dir, an Epoch zip built from the CSV fixtures, and the service.
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ export interface FixtureStack {
   sandboxRoot: string;
   sandboxHome: string;
   epochZip: string;
+  stubLog: string;
   service: ReturnType<typeof Bun.spawn>;
   close: (keep?: boolean) => Promise<void>;
 }
@@ -42,6 +43,29 @@ export async function startFixtureStack(options: { port?: number } = {}): Promis
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   await mkdir(join(sandboxRoot, "magpie"), { recursive: true, mode: 0o700 });
   await mkdir(sandboxHome, { recursive: true, mode: 0o700 });
+
+  // The unlisted providers' prices come one `magpie model price` each: the
+  // stub answers those from a fixture and hands every other command to the
+  // real magpie, so the write-back checks still drive the real CLI.
+  const stubLog = join(temp, "stub-calls.log");
+  await writeFile(stubLog, "");
+  const stubBin = join(temp, "magpie-stub");
+  const realMagpie = Bun.which("magpie") ?? "/nonexistent/magpie";
+  await writeFile(stubBin, `#!/bin/sh
+if [ "$1" = "model" ] && [ "$2" = "price" ] && [ $# -eq 3 ]; then
+  id="$3"
+  printf '%s\\n' "$id" >> "$PARETO_STUB_LOG"
+  case "$id" in
+    market-chan/market-model-a) printf '$1.5/$6 per 1M in/out | %s\\n  | cache read $0.15, cache write $1.5 (5 min), $3 (1 hour)\\n' "$id" ;;
+    market-chan/market-model-b) printf '$3/$12 per 1M in/out | %s\\n  | cache read $0.3, cache write $3 (5 min), $6 (1 hour)\\n' "$id" ;;
+    market-chan/market-free) printf '$0/$0 per 1M in/out | %s\\n  | cache read $0, cache write $0 (5 min), $0 (1 hour)\\n' "$id" ;;
+    *) printf '%s | no price is known for it\\n' "$id" ;;
+  esac
+  exit 0
+fi
+exec "$PARETO_STUB_REAL" "$@"
+`);
+  await chmod(stubBin, 0o755);
 
   await cp(join(root, "fixtures/providers.json"), join(configDir, "providers.json"));
   await cp(join(root, "fixtures/plugin-providers.json"), join(configDir, "plugin-providers.json"));
@@ -109,6 +133,9 @@ export async function startFixtureStack(options: { port?: number } = {}): Promis
       PARETO_EPOCH_URL: epochZip,
       PARETO_ALIASES: join(root, "fixtures/aliases.json"),
       PARETO_MAGPIE_ENV: JSON.stringify({ XDG_CONFIG_HOME: sandboxRoot, HOME: sandboxHome }),
+      PARETO_MAGPIE_BIN: stubBin,
+      PARETO_STUB_LOG: stubLog,
+      PARETO_STUB_REAL: realMagpie,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -163,6 +190,7 @@ export async function startFixtureStack(options: { port?: number } = {}): Promis
     sandboxRoot,
     sandboxHome,
     epochZip,
+    stubLog,
     service: child,
     close: async (keep = false) => {
       child.kill();

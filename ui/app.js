@@ -672,7 +672,10 @@ async function loadChart() {
       ? `${data.board.name} · 快照 ${data.board.snapshot} · ${data.points.length} 个点 · 画像 ${data.profile.label}`
       : "没有榜单数据";
     const dates = data.cacheDates ?? {};
-    $("#cache-dates").textContent = `缓存：models.dev ${fmtDate(dates.models)} · RAP ${fmtDate(dates.rap)} · Epoch ${fmtDate(dates.epoch)} · 网关 ${fmtDate(dates.gateway)}`;
+    $("#cache-dates").textContent = [
+      `缓存：models.dev ${fmtDate(dates.models)} · RAP ${fmtDate(dates.rap)} · Epoch ${fmtDate(dates.epoch)} · 网关 ${fmtDate(dates.gateway)}`,
+      dates.unlisted ? `未列出渠道价 ${fmtDate(dates.unlisted)}` : "",
+    ].filter(Boolean).join(" · ");
     const warnings = data.warnings ?? [];
     $("#warnings").hidden = warnings.length === 0;
     $("#warnings").textContent = warnings.join("；");
@@ -689,6 +692,9 @@ async function loadChart() {
       const still = key ? data.points.find(point => point.id === key) : null;
       if (!still) { state.selected = null; renderPointActions(); }
     }
+    lastChart = data;
+    unmatchedShowAll = false;
+    scheduleUnlistedPoll(data.unlistedPending);
     await loadSubscription();
   } catch (error) {
     $("#warnings").hidden = false;
@@ -746,6 +752,22 @@ function renderLegend(data) {
   }
 }
 
+// A market provider brings hundreds of models: the matching table shows the
+// first page of them and the rest behind one button (expanding stays until
+// the next load).
+const UNMATCHED_FIRST = 40;
+let unmatchedShowAll = false;
+let lastChart = null;
+
+// The unlisted providers' prices are one magpie process a model, filled in
+// the background: look again while that runs, and stop once it is done.
+let unlistedPoll = null;
+function scheduleUnlistedPoll(pending) {
+  if (unlistedPoll) { clearTimeout(unlistedPoll); unlistedPoll = null; }
+  if (!pending || !pending.total || pending.done >= pending.total) return;
+  unlistedPoll = setTimeout(() => { unlistedPoll = null; loadChart(); }, 20000);
+}
+
 function renderProviderChips(data) {
   const box = $("#provider-chips");
   box.replaceChildren();
@@ -756,11 +778,14 @@ function renderProviderChips(data) {
   }
   box.append(el("span", "muted chip-label", "渠道："));
   for (const provider of providers) {
-    const chip = el("button", `provider-chip${provider.hidden ? " hidden" : ""}`, `${provider.name || provider.id} · ${provider.modelCount}`);
+    const chip = el("button", `provider-chip${provider.hidden ? " hidden" : ""}${provider.unlisted ? " unlisted" : ""}`, `${provider.name || provider.id} · ${provider.modelCount}`);
     chip.type = "button";
     chip.dataset.testid = "provider-chip";
     chip.dataset.provider = provider.id;
-    chip.title = provider.hidden ? `点击显示 ${provider.id}` : `点击隐藏 ${provider.id}`;
+    chip.title = [
+      provider.unlisted ? `${provider.id} 在 magpie 里设为只在路由组使用，/v1/models 不列出它，价格由 magpie model price 取` : "",
+      provider.hidden ? `点击显示 ${provider.id}` : `点击隐藏 ${provider.id}`,
+    ].filter(Boolean).join(" · ");
     chip.addEventListener("click", async () => {
       try {
         await api("/api/state/providers", { method: "POST", body: { provider: provider.id, hidden: !provider.hidden } });
@@ -792,7 +817,8 @@ function renderNameMatching(data) {
     const head = el("tr");
     for (const label of ["模型", "出现渠道", "映射到榜单模型", ""]) head.append(el("th", "", label));
     table.append(head);
-    for (const item of unmatched) {
+    const rows = unmatchedShowAll ? unmatched : unmatched.slice(0, UNMATCHED_FIRST);
+    for (const item of rows) {
       const tr = el("tr");
       const modelCell = el("td");
       modelCell.append(el("code", "", item.model));
@@ -838,6 +864,16 @@ function renderNameMatching(data) {
       table.append(tr);
     }
     box.append(table);
+    if (unmatched.length > UNMATCHED_FIRST) {
+      const rest = el("button", "", unmatchedShowAll ? `收起（只看前 ${UNMATCHED_FIRST} 个）` : `展开全部 ${unmatched.length} 个`);
+      rest.type = "button";
+      rest.dataset.testid = "unmatched-more";
+      rest.addEventListener("click", () => {
+        unmatchedShowAll = !unmatchedShowAll;
+        if (lastChart) renderNameMatching(lastChart);
+      });
+      box.append(rest);
+    }
   }
 
   const aliasBox = $("#manual-aliases");

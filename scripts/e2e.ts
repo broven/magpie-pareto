@@ -18,7 +18,7 @@ async function digest(path: string): Promise<string | null> {
 const hashBefore = { providers: await digest(realProviders), settings: await digest(realSettings) };
 
 const stack = await startFixtureStack();
-const { base, token, sandboxRoot } = stack;
+const { base, token, sandboxRoot, stubLog } = stack;
 const auth = () => ({ "x-pareto-token": token });
 const artifact: any = {
   started: new Date().toISOString(),
@@ -93,6 +93,48 @@ try {
   assert.equal(c1.boards.length, 10, "8 RAP boards plus ECI and SWE");
   check("1 only /v1/models provider/model entries; group and auto skipped", {
     providers: [...providers], boards: c1.boards.map((board: any) => board.id),
+  });
+
+  // 1e: a provider magpie keeps for routing groups alone (providers.json
+  // unlisted) is not in /v1/models; the chart draws it too, priced one
+  // `magpie model price` a model, filled in the background (never holding a
+  // chart request), and it is marked on its chip.
+  assert.ok(!providers.has("market-chan"), "an unlisted provider is not in /v1/models");
+  let waited = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  const pendingSeen = Boolean(waited.unlistedPending) || Boolean(waited.providers.find((provider: any) => provider.id === "market-chan"));
+  const waitDeadline = Date.now() + 20_000;
+  while (waited.unlistedPending) {
+    if (Date.now() > waitDeadline) throw new Error("the unlisted price fill did not finish");
+    await Bun.sleep(120);
+    waited = await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  }
+  const marketChip = waited.providers.find((provider: any) => provider.id === "market-chan");
+  assert.ok(marketChip, "the unlisted provider reaches the chart's provider list");
+  assert.equal(marketChip.unlisted, true, "the chip says the provider is unlisted");
+  assert.equal(marketChip.modelCount, 3, "the three priced models count; the one magpie can't price doesn't");
+  const noScoreOf = (data: any, provider: string, model: string) =>
+    data.noScore.find((item: any) => item.provider === provider && item.model === model);
+  const marketA = noScoreOf(waited, "market-chan", "market-model-a");
+  assert.ok(marketA, "a priced unlisted model is drawn (no board score: the no-score band)");
+  assert.equal(marketA.price.input, 1.5);
+  assert.equal(marketA.price.output, 6);
+  assert.equal(marketA.price.cache_read, 0.15);
+  assert.equal(marketA.price.cache_write, 1.5);
+  const marketFree = noScoreOf(waited, "market-chan", "market-free");
+  assert.ok(marketFree && marketFree.free === true, "a free unlisted model goes in the free column");
+  assert.ok(!noScoreOf(waited, "market-chan", "market-unknown"), "a model magpie knows no price of is not drawn");
+  assert.ok(waited.warnings.some((warning: string) => warning.includes("拿不到价格")), "the page says one model had no price");
+  assert.ok(waited.cacheDates.unlisted, "the unlisted prices carry their own cache date");
+  const callsAfterFill = (await readFile(stubLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(callsAfterFill.length, 4, "one magpie model price call a model");
+  await chart({ board: "aa_intelligence_index", profile: "group:g1" });
+  const callsAfterSecondChart = (await readFile(stubLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(callsAfterSecondChart.length, callsAfterFill.length, "a chart request with a fresh cache calls the CLI none");
+  const unlistedGroupPreview = await post("/api/group/preview", { group: "g1", provider: "market-chan", model: "market-model-a", mode: "append" });
+  assert.equal(unlistedGroupPreview.ok, true, unlistedGroupPreview.error);
+  assert.ok(unlistedGroupPreview.after.includes("market-chan/market-model-a"), "an unlisted model can be written into a group");
+  check("1e unlisted providers drawn with CLI prices, filled in the background", {
+    pendingSeen, modelCount: marketChip.modelCount, price: marketA.price, calls: callsAfterFill.length,
   });
 
   // 1b: every point / no-score entry carries its lab (vendor); known model-id

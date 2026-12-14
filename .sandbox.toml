@@ -1,0 +1,3 @@
+runtime = "sandbox"
+size = "2C4G"
+note = "轻量 Bun/TypeScript 插件与前端页面，2C4G 足够"

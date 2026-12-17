@@ -4,6 +4,7 @@ import {
   officialFor,
   readGroups,
   readProviderNames,
+  readUnlistedProviders,
   readUsageLines,
   type CatalogModel,
   type DataBundle,
@@ -64,6 +65,7 @@ export interface NoScorePoint {
   match: { kind: string; confirmed: boolean; model: string } | null;
   releaseDate: string;
   quotaMultiplier: number | null;
+  market?: { discount: number; liveDiscount: number | null; sellers: number; ttftMs: number | null };
 }
 
 export interface ChartLink {
@@ -84,7 +86,7 @@ export interface ChartData {
   noScore: NoScorePoint[];
   links: ChartLink[];
   labs: Array<{ id: string; name: string }>;
-  providers: Array<{ id: string; name: string; modelCount: number; hidden: boolean }>;
+  providers: Array<{ id: string; name: string; modelCount: number; hidden: boolean; unlisted?: boolean }>;
   boardModels: string[];
   unmatched: Array<{ model: string; providers: string[] }>;
   hiddenModels: Array<{ model: string; providers: string[] }>;
@@ -93,6 +95,10 @@ export interface ChartData {
   profiles: Array<{ id: string; label: string }>;
   groups: Array<{ id: string; name: string }>;
   cacheDates: Record<string, string>;
+  /** a background price fill for the unlisted providers, when one runs */
+  unlistedPending?: { providers: string[]; total: number; done: number };
+  /** the marketplace price writer's last run, when one is configured */
+  marketSync?: { at: string; wrote: number; total: number; providers: string[]; error?: string };
   warnings: string[];
   freeColumn: boolean;
 }
@@ -202,6 +208,7 @@ function priceWithBlend(price: Price, vector: { input: number; output: number; c
 export async function computeChart(paths: Paths = resolvePaths(), store = new DataStore(paths), params: ChartParams = {}): Promise<ChartData> {
   const state = await readState(paths);
   const data: DataBundle = await store.ensure();
+  const syncStatus = store.syncStatus?.() ?? null;
   const aliases = (await readJson<Record<string, AliasEntry>>(paths.aliasesFile)) ?? {};
   const groups = readGroups(paths);
   const usageRows = await readUsageLines(paths);
@@ -271,6 +278,7 @@ export async function computeChart(paths: Paths = resolvePaths(), store = new Da
       groups: groupIds,
       releaseDate,
       quotaMultiplier,
+      ...(gateway.market ? { market: gateway.market } : {}),
     };
     let made = false;
     if (index && match) {
@@ -345,8 +353,15 @@ export async function computeChart(paths: Paths = resolvePaths(), store = new Da
     if (!gateway.pricing) continue;
     providerCounts.set(gateway.provider, (providerCounts.get(gateway.provider) ?? 0) + 1);
   }
+  const unlistedIDs = new Set(readUnlistedProviders(paths).map(provider => provider.id));
   const providers = [...providerCounts.entries()]
-    .map(([id, modelCount]) => ({ id, name: providerNames.get(id) ?? id, modelCount, hidden: hiddenProviders.has(id) }))
+    .map(([id, modelCount]) => ({
+      id,
+      name: providerNames.get(id) ?? id,
+      modelCount,
+      hidden: hiddenProviders.has(id),
+      ...(unlistedIDs.has(id) ? { unlisted: true } : {}),
+    }))
     .sort((a, b) => a.id.localeCompare(b.id));
 
   const boardModels = index
@@ -420,6 +435,8 @@ export async function computeChart(paths: Paths = resolvePaths(), store = new Da
     groups: groups.filter(group => !(group.hidden && group.members.length === 0)).map(group => ({ id: group.id, name: group.name })),
     cacheDates: data.cacheDates,
     warnings,
+    ...(data.unlistedPending ? { unlistedPending: data.unlistedPending } : {}),
+    ...(syncStatus ? { marketSync: syncStatus } : {}),
     freeColumn: true,
   };
 }

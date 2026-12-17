@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolvePaths, type Paths } from "./config";
 import { fetchBytes, fetchText, isStale, nowIso, readJson, readText, atomicWriteJson } from "./util";
+import { resolveMagpieBin, runMagpie } from "./magpie";
+import { MarketCache, type MarketPrice } from "./market";
 import { unzipEntries } from "./zip";
 import { normalizeModelId, stripProvider } from "./normalize";
 
@@ -12,6 +14,15 @@ export interface Price {
   cache_write: number;
 }
 
+/** The marketplace quote behind a channel's price: the chart shows the
+ * trusted-seller price, and the tooltip says how deep the discount goes. */
+export interface MarketQuote {
+  discount: number;
+  liveDiscount: number | null;
+  sellers: number;
+  ttftMs: number | null;
+}
+
 export interface GatewayModel {
   provider: string;
   model: string;
@@ -19,6 +30,8 @@ export interface GatewayModel {
   pricing: Price | null;
   freeMarked: boolean;
   reasoningLevels: string[];
+  /** set when a marketplace feed priced this row, not the gateway */
+  market?: MarketQuote;
 }
 
 export interface CatalogModel {
@@ -97,6 +110,10 @@ export interface DataBundle {
   gatewayFetchedAt: string;
   cacheDates: Record<string, string>;
   warnings: string[];
+  /** a price fill still running for the unlisted providers, when there is one */
+  unlistedPending?: UnlistedPending;
+  /** when a marketplace feed last priced its channel, "" when there is none */
+  marketFetchedAt?: string;
 }
 
 const CACHE_FILES = {
@@ -104,7 +121,36 @@ const CACHE_FILES = {
   rap: "rap.json",
   epoch: "epoch.json",
   gateway: "gateway.json",
+  unlisted: "unlisted-prices.json",
 } as const;
+
+// A provider kept for routing groups alone ("Only through routing groups"
+// in magpie) never reaches /v1/models: its models are still served, by
+// their provider/model ids and through the groups they are in. The chart
+// draws them too, or a market provider's quotes would be exactly the ones
+// the reader can't see.
+export interface UnlistedProvider {
+  id: string;
+  name: string;
+  models: string[];
+}
+
+interface UnlistedPrices {
+  fetchedAt: string;
+  /** "provider/model" -> what magpie bills it, null when it knows no price */
+  prices: Record<string, Price | null>;
+}
+
+/** How far a background price fill is, for the page to say and to poll on. */
+export interface UnlistedPending {
+  providers: string[];
+  total: number;
+  done: number;
+}
+
+const UNLISTED_TTL_HOURS = 24;
+const UNLISTED_CONCURRENCY = 6;
+const UNLISTED_TIMEOUT_MS = 20_000;
 
 interface Cached<T> {
   fetchedAt: string;
@@ -347,12 +393,97 @@ async function readCache<T>(cacheDir: string, name: string): Promise<Cached<T> |
   return raw;
 }
 
+/** The providers magpie keeps for routing groups alone: providers.json's
+ * `unlisted` ones with a model list of their own. Switched-off and
+ * model-less ones are left out, as an empty group would be. */
+export function readUnlistedProviders(paths: Paths): UnlistedProvider[] {
+  try {
+    const raw = JSON.parse(readFileSync(paths.providersFile, "utf8"));
+    const out: UnlistedProvider[] = [];
+    for (const provider of Array.isArray(raw?.providers) ? raw.providers : []) {
+      if (!provider || typeof provider !== "object") continue;
+      if (provider.unlisted !== true || provider.off === true || provider.noModels === true) continue;
+      const id = String(provider.id ?? "");
+      if (!id) continue;
+      const models = Array.isArray(provider.models) ? provider.models.map(String).filter(Boolean) : [];
+      if (!models.length) continue;
+      out.push({ id, name: String(provider.name ?? id), models: [...new Set(models)] });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** One provider's exposed models, whichever way it is set up (a marketplace
+ * channel is unlisted, a plain one is not): the price writer needs the list
+ * regardless. */
+export function readProviderModels(paths: Paths, providerID: string): string[] {
+  try {
+    const raw = JSON.parse(readFileSync(paths.providersFile, "utf8"));
+    for (const provider of Array.isArray(raw?.providers) ? raw.providers : []) {
+      if (!provider || typeof provider !== "object" || String(provider.id ?? "") !== providerID) continue;
+      if (provider.off === true || provider.noModels === true) return [];
+      return Array.isArray(provider.models) ? provider.models.map(String).filter(Boolean) : [];
+    }
+  } catch { /* no providers file: nothing to write */ }
+  return [];
+}
+
+const PRICE_HEAD = /\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)\s+per\s+1M\s+in\/out/i;
+const PRICE_CACHE_READ = /\bcache read \$([0-9]+(?:\.[0-9]+)?)/i;
+const PRICE_CACHE_WRITE = /\bcache write \$([0-9]+(?:\.[0-9]+)?)/i;
+
+/** `magpie model price <provider/model>`'s price: the first line carries
+ * in/out, the second cache read and the 5-minute cache write ("$5 (5 min),
+ * $8 (1 hour)" — the 5-minute one is what the chart's four parts hold).
+ * Anything else, "no price is known for it" included, is no price. */
+export function parsePriceOutput(stdout: string): Price | null {
+  const text = String(stdout ?? "");
+  const head = PRICE_HEAD.exec(text);
+  if (!head) return null;
+  const input = Number(head[1]);
+  const output = Number(head[2]);
+  if (!Number.isFinite(input) || !Number.isFinite(output)) return null;
+  const cacheRead = PRICE_CACHE_READ.exec(text);
+  const cacheWrite = PRICE_CACHE_WRITE.exec(text);
+  return {
+    input,
+    output,
+    cache_read: cacheRead ? Number(cacheRead[1]) : input,
+    cache_write: cacheWrite ? Number(cacheWrite[1]) : input,
+  };
+}
+
+export async function eachLimited<T>(items: T[], limit: number, job: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      await job(items[index]);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export class DataStore {
   paths: Paths;
+  /** the magpie CLI the unlisted prices and the write-backs go through */
+  bin: string;
   private refreshing: Promise<{ warnings: string[] }> | null = null;
+  private unlistedRefresh: Promise<{ prices: Record<string, Price | null> }> | null = null;
+  private unlistedPending: UnlistedPending | null = null;
+  private marketCache: MarketCache;
+  /** the price writer's last run, and how to run it now, set by the service
+   * (market-sync.ts) */
+  syncStatus: (() => { at: string; wrote: number; total: number; providers: string[]; error?: string } | null) | null = null;
+  syncRun: (() => Promise<unknown>) | null = null;
 
-  constructor(paths: Paths = resolvePaths()) {
+  constructor(paths: Paths = resolvePaths(), bin: string = resolveMagpieBin(), market: MarketCache = new MarketCache()) {
     this.paths = paths;
+    this.bin = bin;
+    this.marketCache = market;
   }
 
   private async refreshCatalog(): Promise<CatalogData> {
@@ -377,6 +508,76 @@ export class DataStore {
     const raw = await response.json();
     const free = readPluginFree(this.paths.pluginProvidersFile);
     return { models: parseGatewayModels(raw, free), fetchedAt: nowIso() };
+  }
+
+  private unlistedKeys(providers: UnlistedProvider[]): string[] {
+    return providers.flatMap(provider => provider.models.map(model => `${provider.id}/${model}`));
+  }
+
+  /** Every unlisted model's price, one `magpie model price` each: the same
+   * EffectivePrice /v1/models answers with, through the CLI that reads it
+   * (the user's own prices, the provider's rate, the catalogs). A process
+   * each, so a fill runs a few at a time and the page reads what is in. */
+  private async fetchUnlistedPrices(providers: UnlistedProvider[], keys: string[]): Promise<Record<string, Price | null>> {
+    const prices: Record<string, Price | null> = {};
+    this.unlistedPending = { providers: providers.map(provider => provider.id), total: keys.length, done: 0 };
+    try {
+      await eachLimited(keys, UNLISTED_CONCURRENCY, async key => {
+        const result = await runMagpie(this.bin, ["model", "price", key], { timeoutMs: UNLISTED_TIMEOUT_MS });
+        prices[key] = result.code === 0 ? parsePriceOutput(result.stdout) : null;
+        if (this.unlistedPending) this.unlistedPending.done += 1;
+      });
+    } finally {
+      this.unlistedPending = null;
+    }
+    return prices;
+  }
+
+  private refreshUnlisted(providers: UnlistedProvider[]): Promise<{ prices: Record<string, Price | null> }> {
+    if (!this.unlistedRefresh) {
+      this.unlistedRefresh = (async () => {
+        try {
+          const keys = this.unlistedKeys(providers);
+          const prices = await this.fetchUnlistedPrices(providers, keys);
+          const fetchedAt = nowIso();
+          await atomicWriteJson(join(this.paths.cacheDir, CACHE_FILES.unlisted), {
+            fetchedAt,
+            data: { fetchedAt, prices } satisfies UnlistedPrices,
+          });
+          return { prices };
+        } finally {
+          this.unlistedRefresh = null;
+        }
+      })();
+    }
+    return this.unlistedRefresh;
+  }
+
+  /** The unlisted prices to draw with: the cache as it is (the fill is a
+   * process per model, so it never holds a chart request up), refilled in
+   * the background once it is stale, incomplete or missing. */
+  private async unlistedPrices(providers: UnlistedProvider[]): Promise<{
+    prices: Record<string, Price | null>;
+    fetchedAt: string;
+    pending: UnlistedPending | null;
+    warnings: string[];
+  }> {
+    const cache = await readCache<UnlistedPrices>(this.paths.cacheDir, CACHE_FILES.unlisted);
+    const keys = this.unlistedKeys(providers);
+    const complete = !!cache && keys.every(key => Object.hasOwn(cache.data.prices, key));
+    if (!cache || !complete || isStale(cache.fetchedAt, UNLISTED_TTL_HOURS)) {
+      void this.refreshUnlisted(providers).catch(() => {});
+    }
+    const prices = cache?.data?.prices ?? {};
+    const pending = this.unlistedPending;
+    const warnings: string[] = [];
+    if (pending) {
+      warnings.push(`未列出渠道：${pending.providers.join("、")} 正在后台取价（${pending.done}/${pending.total}），完成后刷新页面即可看到`);
+    } else if (cache) {
+      const unknown = keys.filter(key => prices[key] == null).length;
+      if (unknown) warnings.push(`未列出渠道：${unknown}/${keys.length} 个模型拿不到价格（多为图片/视频等不按 token 计价的模型），图上不画`);
+    }
+    return { prices, fetchedAt: cache?.fetchedAt ?? "", pending, warnings };
   }
 
   async refreshAll(): Promise<{ warnings: string[] }> {
@@ -438,6 +639,61 @@ export class DataStore {
       if (!gateway.length) warnings.push(`gateway: ${error?.message ?? error}`);
       else warnings.push(`gateway: 使用缓存（${error?.message ?? error}）`);
     }
+    // Marketplace channels: what a request really costs there is the trusted
+    // seller's offer, a discount on the reference price the gateway reports.
+    let marketFetchedAt = "";
+    const market = new Map<string, Map<string, MarketPrice>>();
+    try {
+      const quoted = await this.marketCache.prices(this.paths);
+      marketFetchedAt = quoted.fetchedAt;
+      for (const [provider, prices] of quoted.byProvider) market.set(provider, prices);
+      for (const model of gateway) {
+        const price = market.get(model.provider)?.get(model.model.toLowerCase());
+        if (!price) continue;
+        model.pricing = { input: price.input, output: price.output, cache_read: price.cache_read, cache_write: price.cache_write };
+        model.market = { discount: price.discount, liveDiscount: price.liveDiscount, sellers: price.sellers, ttftMs: price.ttftMs };
+      }
+    } catch (error: any) {
+      warnings.push(`market: ${error?.message ?? error}`);
+    }
+
+    // The providers /v1/models leaves out: same chart, same axis, priced
+    // through the CLI as the gateway prices them.
+    let unlistedFetchedAt = "";
+    let unlistedPending: UnlistedPending | undefined;
+    const unlistedProviders = readUnlistedProviders(this.paths);
+    if (unlistedProviders.length) {
+      try {
+        const priced = await this.unlistedPrices(unlistedProviders);
+        unlistedFetchedAt = priced.fetchedAt;
+        unlistedPending = priced.pending ?? undefined;
+        warnings.push(...priced.warnings);
+        const seen = new Set(gateway.map(model => model.id));
+        for (const provider of unlistedProviders) {
+          for (const model of provider.models) {
+            const id = `${provider.id}/${model}`;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const price = market.get(provider.id)?.get(model.toLowerCase());
+            gateway.push({
+              provider: provider.id,
+              model,
+              id,
+              pricing: price
+                ? { input: price.input, output: price.output, cache_read: price.cache_read, cache_write: price.cache_write }
+                : priced.prices[id] ?? null,
+              freeMarked: false,
+              reasoningLevels: [],
+              ...(price
+                ? { market: { discount: price.discount, liveDiscount: price.liveDiscount, sellers: price.sellers, ttftMs: price.ttftMs } }
+                : {}),
+            });
+          }
+        }
+      } catch (error: any) {
+        warnings.push(`unlisted: ${error?.message ?? error}`);
+      }
+    }
     return {
       catalog,
       rap,
@@ -449,8 +705,12 @@ export class DataStore {
         rap: rap.fetchedAt,
         epoch: epoch.fetchedAt,
         gateway: gatewayFetchedAt,
+        ...(unlistedFetchedAt ? { unlisted: unlistedFetchedAt } : {}),
+        ...(marketFetchedAt ? { market: marketFetchedAt } : {}),
       },
       warnings,
+      ...(marketFetchedAt ? { marketFetchedAt } : {}),
+      ...(unlistedPending ? { unlistedPending } : {}),
     };
   }
 }
